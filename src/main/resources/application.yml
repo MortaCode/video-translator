@@ -1,0 +1,34 @@
+server:
+  port: 8080
+
+spring:
+  thymeleaf:
+    prefix: classpath:/templates/
+    suffix: .html
+    cache: false
+  servlet:
+    multipart:
+      max-file-size: 500MB
+      max-request-size: 500MB
+
+# Vosk offline ASR configuration
+vosk:
+  model-path: vosk-model
+  sample-rate: 16000
+
+# Baidu Translate API (optional - shows [译]原文 if not configured)
+baidu:
+  translate:
+    app-id: ${BAIDU_APP_ID:}
+    secret-key: ${BAIDU_SECRET_KEY:}
+
+# Video scan directories (comma-separated, optional)
+video:
+  scan:
+    dirs: ${VIDEO_SCAN_DIRS:}
+
+# Logging
+logging:
+  level:
+    com.translate: DEBUG
+    org.springframework.web.socket: INFO

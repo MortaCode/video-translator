@@ -1,0 +1,31 @@
+# Maven
+target/
+!.mvn/wrapper/maven-wrapper.jar
+.idea/
+
+# Vosk model (download separately)
+vosk-model/
+
+# IDE
+*.iml
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Logs
+logs/
+*.log
+
+# Env
+.env
+.env.local
+
+# Java
+*.class
+*.jar
+!lib/vosk.jar

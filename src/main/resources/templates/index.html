@@ -1,0 +1,182 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>视频实时翻译 - Online</title>
+    <link rel="stylesheet" href="/css/style.css">
+</head>
+<body>
+    <div class="container">
+        <header>
+            <h1>视频实时字幕翻译</h1>
+            <nav>
+                <a href="/" class="active">在线视频</a>
+                <a href="/local">本地视频</a>
+            </nav>
+        </header>
+
+        <div class="url-bar">
+            <input type="text" id="videoUrl" placeholder="输入视频URL (mp4, webm, m3u8...)"
+                   value="https://www.w3schools.com/html/mov_bbb.mp4">
+            <button id="loadBtn">加载视频</button>
+            <label class="status" style="color:#888;font-size:12px;">跨域视频自动走代理</label>
+        </div>
+
+        <div class="player-wrapper">
+            <div class="video-container" id="videoContainer">
+                <video id="videoPlayer" crossorigin="anonymous" controls playsinline></video>
+                <div class="subtitle-overlay" id="subtitleOverlay">
+                    <div class="subtitle-original" id="subtitleOriginal"></div>
+                    <div class="subtitle-translated" id="subtitleTranslated"></div>
+                </div>
+            </div>
+        </div>
+
+        <div class="controls">
+            <button id="startBtn" disabled>开始翻译</button>
+            <button id="stopBtn" disabled>停止翻译</button>
+            <button id="clearBtn">清除字幕</button>
+            <span class="status" id="status">就绪</span>
+        </div>
+
+        <div class="log-panel" id="logPanel">
+            <h3>识别历史</h3>
+            <div class="log-content" id="logContent"></div>
+        </div>
+    </div>
+
+    <script src="/js/audio-capture.js"></script>
+    <script src="/js/subtitle-display.js"></script>
+    <script>
+        const videoEl = document.getElementById('videoPlayer');
+        const loadBtn = document.getElementById('loadBtn');
+        const startBtn = document.getElementById('startBtn');
+        const stopBtn = document.getElementById('stopBtn');
+        const clearBtn = document.getElementById('clearBtn');
+        const statusEl = document.getElementById('status');
+        const logContent = document.getElementById('logContent');
+        const urlInput = document.getElementById('videoUrl');
+
+        let audioCapture = null;
+        let ws = null;
+        let subtitleDisplay = new SubtitleDisplay('subtitleOriginal', 'subtitleTranslated');
+
+        // Resolve video URL: use proxy for external URLs to avoid CORS issues
+        function resolveVideoUrl(url) {
+            if (!url) return url;
+            // Absolute URLs to other hosts go through proxy
+            if (url.startsWith('http://') || url.startsWith('https://')) {
+                const currentHost = location.host;
+                try {
+                    const urlHost = new URL(url).host;
+                    if (urlHost !== location.host && !urlHost.endsWith('localhost')) {
+                        return '/api/videos/proxy?url=' + encodeURIComponent(url);
+                    }
+                } catch (e) {}
+            }
+            return url;
+        }
+
+        loadBtn.addEventListener('click', () => {
+            const rawUrl = urlInput.value.trim();
+            if (!rawUrl) return;
+            stopSession();
+            const url = resolveVideoUrl(rawUrl);
+            videoEl.src = url;
+            videoEl.load();
+            videoEl.play().then(() => {
+                startBtn.disabled = false;
+                statusEl.textContent = '视频已加载' + (url !== rawUrl ? ' (代理)' : '');
+            }).catch(e => {
+                statusEl.textContent = '加载失败: ' + e.message;
+            });
+        });
+
+        startBtn.addEventListener('click', async () => {
+            try {
+                statusEl.textContent = '连接WebSocket...';
+                ws = new WebSocket((location.protocol === 'https:' ? 'wss:' : 'ws:') + '//' + location.host + '/ws/audio');
+                ws.binaryType = 'arraybuffer';
+
+                await new Promise((resolve, reject) => {
+                    ws.onopen = resolve;
+                    setTimeout(() => reject(new Error('WebSocket连接超时')), 5000);
+                });
+
+                ws.onmessage = (event) => {
+                    try {
+                        const msg = JSON.parse(event.data);
+                        handleSubtitleMessage(msg);
+                    } catch (e) {
+                        console.error('Parse error:', e);
+                    }
+                };
+                ws.onerror = () => { statusEl.textContent = 'WebSocket错误'; };
+                ws.onclose = () => { statusEl.textContent = '连接已关闭'; };
+
+                statusEl.textContent = '启动音频捕获...';
+                audioCapture = new AudioCapture(videoEl);
+                await audioCapture.start((pcmData) => {
+                    if (ws && ws.readyState === WebSocket.OPEN) {
+                        ws.send(pcmData.buffer);
+                    }
+                });
+
+                startBtn.disabled = true;
+                stopBtn.disabled = false;
+                loadBtn.disabled = true;
+                statusEl.textContent = '翻译中...';
+            } catch (e) {
+                statusEl.textContent = '启动失败: ' + e.message;
+                console.error(e);
+            }
+        });
+
+        stopBtn.addEventListener('click', stopSession);
+        clearBtn.addEventListener('click', () => {
+            subtitleDisplay.clear();
+            logContent.innerHTML = '';
+        });
+
+        function stopSession() {
+            if (audioCapture) { audioCapture.stop(); audioCapture = null; }
+            if (ws) { ws.close(); ws = null; }
+            startBtn.disabled = false;
+            stopBtn.disabled = true;
+            loadBtn.disabled = false;
+        }
+
+        function handleSubtitleMessage(msg) {
+            if (msg.type === 'ready') {
+                statusEl.textContent = 'ASR就绪';
+            } else if (msg.type === 'partial' || msg.type === 'final') {
+                if (msg.original) {
+                    subtitleDisplay.show(msg.original, msg.translated || '');
+                }
+                if (msg.type === 'final' && msg.original) {
+                    addToLog(msg.original, msg.translated);
+                }
+            } else if (msg.type === 'error') {
+                statusEl.textContent = '错误: ' + msg.original;
+            }
+        }
+
+        function addToLog(original, translated) {
+            const div = document.createElement('div');
+            div.className = 'log-entry';
+            div.innerHTML = `<span class="log-original">${escapeHtml(original)}</span>`
+                + `<span class="log-arrow">→</span>`
+                + `<span class="log-translated">${escapeHtml(translated || '')}</span>`;
+            logContent.prepend(div);
+            while (logContent.children.length > 50) logContent.removeChild(logContent.lastChild);
+        }
+
+        function escapeHtml(text) {
+            const d = document.createElement('div');
+            d.textContent = text;
+            return d.innerHTML;
+        }
+    </script>
+</body>
+</html>

@@ -1,0 +1,205 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>视频实时翻译 - 本地视频</title>
+    <link rel="stylesheet" href="/css/style.css">
+    <style>
+        .video-list { max-height: 400px; overflow-y: auto; margin: 16px 0; border: 1px solid #333; border-radius: 8px; background: #1a1a2e; }
+        .video-item { display: flex; align-items: center; padding: 12px 16px; cursor: pointer; border-bottom: 1px solid #2a2a4a; transition: background .15s; gap: 12px; }
+        .video-item:hover { background: #252550; }
+        .video-item.active { background: #2a2a6a; border-left: 3px solid #7c7cf8; }
+        .video-item .vname { flex: 1; font-size: 14px; color: #ccc; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+        .video-item .vsize { font-size: 12px; color: #888; white-space: nowrap; }
+        .video-item .vsource { font-size: 11px; padding: 2px 8px; border-radius: 10px; background: #333; color: #aaa; }
+        .upload-area input { display: none; }
+        .upload-btn { padding: 10px 24px; background: #2a2a5a; border: 2px dashed #555; color: #aaa; border-radius: 8px; cursor: pointer; font-size: 14px; display: inline-block; }
+        .upload-btn:hover { border-color: #7c7cf8; color: #ccc; }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <header>
+            <h1>视频实时字幕翻译</h1>
+            <nav>
+                <a href="/">在线视频</a>
+                <a href="/local" class="active">本地视频</a>
+            </nav>
+        </header>
+
+        <div class="controls" style="margin-bottom:12px;">
+            <button id="refreshBtn">刷新列表</button>
+            <label class="upload-btn" for="fileInput">+ 选择文件</label>
+            <input type="file" id="fileInput" accept="video/*">
+            <span class="status" id="scanStatus"></span>
+        </div>
+
+        <div class="video-list" id="videoList">
+            <div style="padding:40px;text-align:center;color:#555;">点击「刷新列表」扫描视频</div>
+        </div>
+
+        <div class="player-wrapper">
+            <div class="video-container" id="videoContainer">
+                <video id="videoPlayer" crossorigin="anonymous" controls playsinline></video>
+                <div class="subtitle-overlay" id="subtitleOverlay">
+                    <div class="subtitle-original" id="subtitleOriginal"></div>
+                    <div class="subtitle-translated" id="subtitleTranslated"></div>
+                </div>
+            </div>
+        </div>
+
+        <div class="controls">
+            <button id="startBtn" disabled>开始翻译</button>
+            <button id="stopBtn" disabled>停止翻译</button>
+            <button id="clearBtn">清除字幕</button>
+            <span class="status" id="status">就绪</span>
+        </div>
+    </div>
+
+    <script src="/js/audio-capture.js"></script>
+    <script src="/js/subtitle-display.js"></script>
+    <script>
+        const videoEl = document.getElementById('videoPlayer');
+        const startBtn = document.getElementById('startBtn');
+        const stopBtn = document.getElementById('stopBtn');
+        const clearBtn = document.getElementById('clearBtn');
+        const statusEl = document.getElementById('status');
+        const scanStatus = document.getElementById('scanStatus');
+        const videoList = document.getElementById('videoList');
+        const refreshBtn = document.getElementById('refreshBtn');
+        const fileInput = document.getElementById('fileInput');
+
+        let audioCapture = null;
+        let ws = null;
+        let subtitleDisplay = new SubtitleDisplay('subtitleOriginal', 'subtitleTranslated');
+
+        refreshBtn.addEventListener('click', loadVideoList);
+
+        fileInput.addEventListener('change', (e) => {
+            const file = e.target.files[0];
+            if (file) {
+                const url = URL.createObjectURL(file);
+                loadVideo(url, file.name);
+            }
+        });
+
+        function loadVideoList() {
+            scanStatus.textContent = '扫描中...';
+            fetch('/api/videos')
+                .then(r => r.json())
+                .then(videos => {
+                    scanStatus.textContent = `找到 ${videos.length} 个视频`;
+                    renderVideoList(videos);
+                })
+                .catch(e => {
+                    scanStatus.textContent = '扫描失败';
+                    console.error(e);
+                });
+        }
+
+        function renderVideoList(videos) {
+            if (!videos.length) {
+                videoList.innerHTML = '<div style="padding:40px;text-align:center;color:#555;">未找到视频文件</div>';
+                return;
+            }
+            videoList.innerHTML = videos.map(v => `
+                <div class="video-item" data-path="${escapeHtml(v.path)}">
+                    <span class="vsource">${escapeHtml(v.source)}</span>
+                    <span class="vname" title="${escapeHtml(v.path)}">${escapeHtml(v.name)}</span>
+                    <span class="vsize">${formatSize(v.size)}</span>
+                </div>
+            `).join('');
+
+            videoList.querySelectorAll('.video-item').forEach(item => {
+                item.addEventListener('click', () => {
+                    videoList.querySelectorAll('.video-item').forEach(el => el.classList.remove('active'));
+                    item.classList.add('active');
+                    loadVideo('/api/videos/stream?path=' + encodeURIComponent(item.dataset.path),
+                              item.querySelector('.vname').textContent);
+                });
+            });
+        }
+
+        function loadVideo(src, name) {
+            stopSession();
+            videoEl.src = src;
+            videoEl.load();
+            videoEl.play().then(() => {
+                startBtn.disabled = false;
+                statusEl.textContent = '已加载: ' + name;
+            }).catch(e => {
+                statusEl.textContent = '播放失败: ' + e.message;
+            });
+        }
+
+        startBtn.addEventListener('click', async () => {
+            try {
+                statusEl.textContent = '连接WebSocket...';
+                ws = new WebSocket((location.protocol === 'https:' ? 'wss:' : 'ws:') + '//' + location.host + '/ws/audio');
+                ws.binaryType = 'arraybuffer';
+
+                await new Promise((resolve, reject) => {
+                    ws.onopen = resolve;
+                    setTimeout(() => reject(new Error('WebSocket连接超时')), 5000);
+                });
+
+                ws.onmessage = (event) => {
+                    try {
+                        const msg = JSON.parse(event.data);
+                        if (msg.type === 'partial' || msg.type === 'final') {
+                            if (msg.original) subtitleDisplay.show(msg.original, msg.translated || '');
+                        } else if (msg.type === 'ready') {
+                            statusEl.textContent = 'ASR就绪';
+                        } else if (msg.type === 'error') {
+                            statusEl.textContent = '错误: ' + msg.original;
+                        }
+                    } catch (e) {}
+                };
+                ws.onclose = () => { statusEl.textContent = '连接已关闭'; };
+                ws.onerror = () => { statusEl.textContent = 'WebSocket错误'; };
+
+                statusEl.textContent = '启动音频捕获...';
+                audioCapture = new AudioCapture(videoEl);
+                await audioCapture.start((pcmData) => {
+                    if (ws && ws.readyState === WebSocket.OPEN) {
+                        ws.send(pcmData.buffer);
+                    }
+                });
+
+                startBtn.disabled = true;
+                stopBtn.disabled = false;
+                statusEl.textContent = '翻译中...';
+            } catch (e) {
+                statusEl.textContent = '启动失败: ' + e.message;
+                console.error(e);
+            }
+        });
+
+        stopBtn.addEventListener('click', stopSession);
+        clearBtn.addEventListener('click', () => subtitleDisplay.clear());
+
+        function stopSession() {
+            if (audioCapture) { audioCapture.stop(); audioCapture = null; }
+            if (ws) { ws.close(); ws = null; }
+            startBtn.disabled = false;
+            stopBtn.disabled = true;
+        }
+
+        function formatSize(bytes) {
+            if (bytes < 1024*1024) return (bytes/1024).toFixed(0) + 'KB';
+            if (bytes < 1024*1024*1024) return (bytes/(1024*1024)).toFixed(1) + 'MB';
+            return (bytes/(1024*1024*1024)).toFixed(1) + 'GB';
+        }
+
+        function escapeHtml(text) {
+            const d = document.createElement('div');
+            d.textContent = text;
+            return d.innerHTML;
+        }
+
+        // Auto-load on page open
+        loadVideoList();
+    </script>
+</body>
+</html>
